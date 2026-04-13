@@ -1,0 +1,348 @@
+---
+title: "Lakes — Data Collection & Preprocessing"
+description: "A comprehensive guide to how spatial lake data and water quality measurements were sourced, cleaned, and prepared for WQI computation in Aquametric."
+icon: "water"
+---
+
+import { Card, CardGroup, Steps, Step, Tabs, Tab, Accordion, AccordionGroup, Note, Warning, Tip, Info, Badge } from "@mintlify/components"
+
+<Info>
+  This document covers the full data collection and preprocessing pipeline for **lakes** in the Aquametric system — from acquiring spatial lake boundaries to aggregating water quality measurements for entropy-based WQI computation.
+</Info>
+
+---
+
+## Overview
+
+<CardGroup cols={2}>
+  <Card title="Spatial Data" icon="map" href="#lake-boundary-data">
+    Lake polygon geometries sourced from the **HydroLAKES** global dataset and clipped to India's administrative boundary.
+  </Card>
+  <Card title="Water Quality Data" icon="flask" href="#water-quality-data">
+    In-situ measurements from **52 GEMStat monitoring stations** across India, normalized to a common temporal range.
+  </Card>
+  <Card title="Spatial Regions" icon="globe" href="#regional-segmentation">
+    India divided into **6 geographic regions** based on OpenStreetMap/Geofabrik boundaries for spatially balanced WQI computation.
+  </Card>
+  <Card title="Temporal Bins" icon="calendar" href="#temporal-segmentation">
+    Data normalized into **12 quarterly intervals** spanning January 2018 to June 2021.
+  </Card>
+</CardGroup>
+
+---
+
+## Lake Boundary Data
+
+Lake polygon geometries were obtained from the **HydroLAKES** dataset — a globally recognized database that provides polygon-level spatial information for lakes and reservoirs worldwide.
+
+<Card title="HydroLAKES Dataset" icon="link" href="https://www.hydrosheds.org/products/hydrolakes">
+  Source: hydrosheds.org/products/hydrolakes — Download the full global dataset here.
+</Card>
+
+### Spatial Clipping to India
+
+The global HydroLAKES shapefile was clipped using the **administrative boundary of India**, restricting all analysis to the study region. This step:
+
+- Removed extraneous global geometries
+- Reduced file size and improved downstream query performance
+- Ensured all lake records were geographically relevant to the study
+
+### Attribute Cleaning & Simplification
+
+After clipping, the dataset was processed to retain only the attributes necessary for spatial analysis and station matching. Redundant columns, null-value fields, and geometry metadata not required for the pipeline were removed.
+
+The following properties were retained from the original HydroLAKES schema:
+
+<Tabs>
+  <Tab title="Retained Attributes">
+
+| Field | Description |
+|---|---|
+| `id` | Internal unique identifier for the lake record |
+| `hylak_id` | HydroLAKES global lake identifier |
+| `lake_name` | Name of the lake (may be `NULL` for unnamed water bodies) |
+| `lake_type` | Lake classification code from HydroLAKES |
+| `lake_area` | Surface area of the lake in km² |
+| `state_id` | State identifier — assigned from the State boundary shapefile |
+| `city_id` | City/district identifier — assigned from the City boundary shapefile |
+| `center` | Centroid point geometry of the lake polygon |
+
+  </Tab>
+</Tabs>
+
+<Note>
+  `lake_name` is `NULL` for a significant number of records in the HydroLAKES dataset. These unnamed water bodies were retained in the pipeline as long as they passed the spatial proximity filter with a GEMStat station.
+</Note>
+
+---
+
+## Water Quality Data
+
+Water quality measurements were sourced from the **GEMStat data portal**, which provides in-situ observations from monitoring stations across India.
+
+<Card title="GEMStat Data Portal" icon="link" href="https://gemstat.org">
+  Source: gemstat.org — Global water quality monitoring data portal maintained by UN Environment.
+</Card>
+
+### Manual Data Collection from GEMStat
+
+Data was collected **manually** from the GEMStat portal by applying the following filters before downloading:
+
+<CardGroup cols={3}>
+  <Card title="Country Filter" icon="flag">
+    Set to **India** to restrict all results to monitoring stations within the country.
+  </Card>
+  <Card title="Water Body Type" icon="water">
+    Filtered to **lakes** specifically, excluding river, groundwater, and estuary station records.
+  </Card>
+  <Card title="Parameter Selection" icon="vials">
+    Individual water quality parameters were selected based on the Aquametric parameter catalogue prior to export.
+  </Card>
+</CardGroup>
+
+<Note>
+  Because GEMStat does not allow bulk export of all parameters at once, data was downloaded in multiple sessions — one per parameter or parameter group — and merged during preprocessing.
+</Note>
+
+### Station–Lake Assignment via 500m Radius
+
+GEMStat records each monitoring station as a **latitude/longitude coordinate point**. These points are rarely situated exactly within a lake polygon — they are often on the bank, on a jetty, or slightly offset due to GPS imprecision in the original records.
+
+To correctly associate each station with a lake, the following spatial logic was applied:
+
+<Steps>
+  <Step title="Project the Station Point">
+    The latitude and longitude of each GEMStat station were used as the center of a **500-metre radius circle**.
+  </Step>
+  <Step title="Check for Lakes Within the Radius">
+    All lake polygons from the HydroLAKES (India-clipped) dataset were checked for intersection with this 500m radius. Any lake whose polygon overlapped the circle was treated as a candidate.
+  </Step>
+  <Step title="Resolve Multiple Candidates — Nearest Lake Wins">
+    If **more than one lake** fell within the 500m radius, the station was assigned to the **nearest lake** — i.e., the lake whose polygon boundary or centroid was closest to the station point. This prevented ambiguous multi-lake assignments.
+  </Step>
+  <Step title="Discard Unmatched Stations">
+    Stations for which **no lake** existed within the 500m radius were discarded. These stations were determined to be associated with other water body types (rivers, reservoirs not in HydroLAKES, etc.) and were not usable for lake WQI computation.
+  </Step>
+  <Step title="Usable Station Count">
+    After applying this assignment process, **52 stations** were retained and linked to their respective lakes. Each station carries the `hylak_id` of its assigned lake for all downstream aggregation.
+  </Step>
+</Steps>
+
+<Warning>
+  Stations that had no lake within 500m were excluded entirely from the pipeline, even if they had complete and high-quality water quality records. A confirmed spatial association with a HydroLAKES polygon was a hard requirement for inclusion.
+</Warning>
+
+<Tip>
+  The 500m threshold was chosen to balance inclusiveness (capturing shore-side installations) with precision (avoiding assignment to lakes that are genuinely far from the station). Using nearest-lake assignment on top of the radius check further eliminates ambiguity in densely lake-clustered regions.
+</Tip>
+
+### Parameters Collected
+
+GEMStat stations do not all measure the same set of parameters — each station reports data for whichever parameters its instruments are configured to measure. The full parameter catalogue used in Aquametric is classified into three tiers:
+
+<AccordionGroup>
+  <Accordion title="Essential Parameters (22)" icon="star">
+    These are the core parameters considered most critical for WQI computation. Most stations had data on at least a subset of these.
+
+    | Parameter | Unit |
+    |---|---|
+    | Arsenic (As) | mg/L |
+    | Cadmium (Cd) | mg/L |
+    | Calcium (Ca) | mg/L |
+    | Chloride (Cl) | mg/L |
+    | Chlorine (Cl₂) | mg/L |
+    | Dissolved Oxygen (DO) | mg/L |
+    | Fecal Coliform | MPN/100mL |
+    | Fluoride (F) | mg/L |
+    | Iron (Fe) | mg/L |
+    | Lead (Pb) | mg/L |
+    | Magnesium (Mg) | mg/L |
+    | Manganese (Mn) | mg/L |
+    | Nickel (Ni) | mg/L |
+    | Nitrate (NO₃) Nitrogen | mg/L |
+    | pH | — |
+    | Total Alkalinity as CaCO₃ | mg/L |
+    | Total Coliforms | MPN/100mL |
+    | Total Dissolved Solids (TDS) | mg/L |
+    | Total Hardness as CaCO₃ | mg/L |
+    | Turbidity | NTU |
+    | Zinc (Zn) | mg/L |
+  </Accordion>
+
+  <Accordion title="Upper-Limit Parameters (Cost Tier)" icon="triangle-exclamation">
+    Parameters with a defined upper permissible limit, sourced from CPCB, WHO, and BIS standards. Includes heavy metals, pesticides, organics, and microbiological indicators.
+
+    Examples: BOD, COD, Ammonia, Aluminium, Arsenic, Benzene, Cadmium, Chlorophyll-a, Chromium, Copper, DDT, Fecal Streptococci, Mercury, Nitrite, Phenols, TDS, TSS, and 60+ others.
+
+    <Tip>
+      Standards for this tier are sourced from CPCB (cpcb.nic.in), WHO Drinking Water Guidelines, and BIS Drinking Water Specifications.
+    </Tip>
+  </Accordion>
+
+  <Accordion title="Interval Parameters" icon="arrows-left-right">
+    Parameters with both a lower and upper permissible limit.
+
+    | Parameter | Lower Limit | Upper Limit | Unit |
+    |---|---|---|---|
+    | Bicarbonate (HCO₃) | 200 | 600 | mg/L |
+    | Chloramines | 0.5 | 1.5 | mg/L |
+    | Chloride (Cl) | 200 | 300 | mg/L |
+    | pH | 6.5 | 8.5 | — |
+  </Accordion>
+
+  <Accordion title="Efficiency Parameters" icon="bolt">
+    Parameters evaluated against both a standard threshold and an ideal (optimal) value.
+
+    | Parameter | Standard Value | Ideal Value | Unit |
+    |---|---|---|---|
+    | Dissolved Oxygen (DO) | 5 | 14.6 | mg/L |
+  </Accordion>
+</AccordionGroup>
+
+<Info>
+  Since different GEMStat stations report data for different parameters, WQI computation was performed using only the parameters available at each station. The entropy-based weighting method inherently accommodates this variability.
+</Info>
+
+---
+
+## Temporal Normalization
+
+Raw GEMStat data spans different date ranges for different stations. To enable consistent cross-station and cross-region comparison, all data was normalized into a **common temporal range** with uniform quarterly bins.
+
+### Normalized Time Periods
+
+The following 12 quarterly intervals were used as the standard temporal framework:
+
+<Tabs>
+  <Tab title="2018">
+
+| Quarter | Period |
+|---|---|
+| Q1 2018 | Jan 2018 – Mar 2018 |
+| Q2 2018 | Apr 2018 – Jul 2018 |
+| Q3 2018 | Aug 2018 – Nov 2018 |
+| Q4 2018 | Dec 2018 – Feb 2019 |
+
+  </Tab>
+  <Tab title="2019">
+
+| Quarter | Period |
+|---|---|
+| Q1 2019 | Mar 2019 – May 2019 |
+| Q2 2019 | Jun 2019 – Aug 2019 |
+| Q3 2019 | Sep 2019 – Nov 2019 |
+| Q4 2019 | Dec 2019 – Feb 2020 |
+
+  </Tab>
+  <Tab title="2020–2021">
+
+| Quarter | Period |
+|---|---|
+| Q1 2020 | Mar 2020 – Jun 2020 |
+| Q2 2020 | Jul 2020 – Oct 2020 |
+| Q3 2020 | Nov 2020 – Feb 2021 |
+| Q4 2021 | Mar 2021 – Jun 2021 |
+
+  </Tab>
+</Tabs>
+
+<Note>
+  Quarterly bins are approximately 3-month windows but are aligned to seasonal patterns rather than strict calendar quarters. This helps capture hydrological seasonality such as monsoon and dry season effects on water quality.
+</Note>
+
+### Why Quarterly Bins?
+
+- **Normalize irregular sampling** — GEMStat stations vary in how frequently they record observations. Binning aggregates these into a consistent unit.
+- **Capture seasonal variation** — Water quality in Indian lakes varies significantly with seasons (pre-monsoon, monsoon, post-monsoon, winter).
+- **Reduce noise** — Averaging multiple readings within a bin smooths out anomalous single-point measurements.
+
+---
+
+## Spatial Segmentation
+
+To reduce spatial bias caused by the uneven geographic distribution of monitoring stations, India was divided into **6 geographic regions**.
+
+### Regional Boundaries
+
+Regional boundaries were derived from the **OpenStreetMap / Geofabrik India dataset**.
+
+<Card title="Geofabrik India Extracts" icon="link" href="https://download.geofabrik.de/asia/india.html">
+  Source: download.geofabrik.de/asia/india — OSM-based administrative boundary extracts for India.
+</Card>
+
+The 6 regions used are:
+
+<CardGroup cols={3}>
+  <Card title="North" icon="compass">
+    Jammu & Kashmir, Himachal Pradesh, Punjab, Uttarakhand, Haryana, Delhi, Uttar Pradesh
+  </Card>
+  <Card title="South" icon="compass">
+    Tamil Nadu, Kerala, Karnataka, Andhra Pradesh, Telangana
+  </Card>
+  <Card title="East" icon="compass">
+    West Bengal, Odisha, Bihar, Jharkhand
+  </Card>
+  <Card title="West" icon="compass">
+    Rajasthan, Gujarat, Maharashtra, Goa
+  </Card>
+  <Card title="Central" icon="compass">
+    Madhya Pradesh, Chhattisgarh
+  </Card>
+  <Card title="Northeast" icon="compass">
+    Assam, Meghalaya, Manipur, Mizoram, Nagaland, Tripura, Arunachal Pradesh, Sikkim
+  </Card>
+</CardGroup>
+
+### Why Regional Segmentation?
+
+Without regional grouping, a cluster of monitoring stations in one part of India would disproportionately influence WQI values for lakes far away. Segmentation ensures that:
+
+- Each lake is compared against stations within its own geographic and climatic context
+- Sparse coverage in some regions does not get overwhelmed by dense coverage in others
+- WQI values are **region-specific** and **environmentally meaningful**
+
+---
+
+## Aggregation Strategy
+
+<Steps>
+  <Step title="Assign Station to Region">
+    Each GEMStat station was spatially joined to one of the 6 regions based on its point geometry.
+  </Step>
+  <Step title="Bin Station Data into Quarters">
+    All timestamped observations for each station were grouped into the 12 quarterly time bins defined above.
+  </Step>
+  <Step title="Compute Mean per Parameter per Quarter">
+    For each station, within each quarterly bin, the **mean value** of each water quality parameter was computed across all available timestamped readings. This produced one representative data point per station per parameter per quarter.
+  </Step>
+  <Step title="Filter by Region and Quarter for WQI">
+    For each lake, WQI was computed using only stations that:
+    - Belong to the **same region** as the lake
+    - Have data in the **same quarterly bin**
+
+    This ensures WQI is both spatially and temporally consistent.
+  </Step>
+</Steps>
+
+<Tip>
+  The combination of regional filtering and quarterly binning means WQI values are robust even where individual station coverage is sparse — the aggregation strategy is designed to be **statistically stable** across India's heterogeneous monitoring network.
+</Tip>
+
+---
+
+## Summary
+
+<CardGroup cols={2}>
+  <Card title="52 Stations Used" icon="location-dot">
+    Manually collected from GEMStat and assigned to lakes using a **500m radius** around each station point, with nearest-lake resolution for overlaps.
+  </Card>
+  <Card title="12 Temporal Bins" icon="calendar-days">
+    Jan 2018 – Jun 2021, divided into quarterly intervals aligned to hydrological seasons.
+  </Card>
+  <Card title="6 Spatial Regions" icon="map-location">
+    North, South, East, West, Central, Northeast — based on Geofabrik OSM boundary data.
+  </Card>
+  <Card title="88+ Parameters Tracked" icon="vials">
+    Across Essential, Cost (upper-limit), Interval, and Efficiency tiers. Station coverage varies per parameter.
+  </Card>
+</CardGroup>
